@@ -1,12 +1,40 @@
 package pogreb
 
 import (
-	"fmt"
+	"io/ioutil"
 	"path/filepath"
 	"testing"
 
 	"github.com/akrylysov/pogreb/internal/assert"
 )
+
+func countSegmentFiles(t *testing.T, path string) int {
+	t.Helper()
+	files, err := ioutil.ReadDir(path)
+	assert.Nil(t, err)
+	var n int
+	for _, f := range files {
+		if filepath.Ext(f.Name()) == segmentExt {
+			n++
+		}
+	}
+	return n
+}
+
+func countSegmentRecords(t *testing.T, db *DB) int {
+	t.Helper()
+	var n int
+	it := newRecoveryIterator(db.datalog.segmentsBySequenceID())
+	for {
+		_, err := it.next()
+		if err == ErrIterationDone {
+			break
+		}
+		assert.Nil(t, err)
+		n++
+	}
+	return n
+}
 
 func TestRecovery(t *testing.T) {
 	segPath := filepath.Join("test.db", segmentName(0, 1))
@@ -68,7 +96,7 @@ func TestRecovery(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-		t.Run(fmt.Sprintf("case %s", testCase.name), func(t *testing.T) {
+		t.Run(testCase.name, func(t *testing.T) {
 			db, err := createTestDB(nil)
 			assert.Nil(t, err)
 			// Fill segment 0.
@@ -190,14 +218,121 @@ func TestRecoveryCompaction(t *testing.T) {
 	assert.Nil(t, db.Close())
 }
 
+// createInterruptedCompactionState leaves an older segment with free space
+// next to a newer segment holding the latest value of key 0, which is what the
+// on-disk state looks like after an interrupted compaction.
+func createInterruptedCompactionState(t *testing.T) *Options {
+	t.Helper()
+	opts := &Options{maxSegmentSize: 1024}
+	db, err := createTestDB(opts)
+	assert.Nil(t, err)
+
+	for j := byte(1); j <= 30; j++ {
+		assert.Nil(t, db.Put([]byte{j}, []byte{1}))
+	}
+	assert.Nil(t, db.Put([]byte{0}, []byte{1}))
+	// Force a new segment without filling the older one.
+	db.datalog.curSeg.meta.Full = true
+	assert.Nil(t, db.Put([]byte{0}, []byte{2}))
+	v, err := db.Get([]byte{0})
+	assert.Nil(t, err)
+	assert.Equal(t, []byte{2}, v)
+	assert.Nil(t, db.Close())
+
+	// Simulate crash.
+	assert.Nil(t, touchFile(filepath.Join("test.db", lockName)))
+	return opts
+}
+
+// Writes acknowledged after a recovery must survive subsequent recoveries.
+func TestRecoveryMultiplePut(t *testing.T) {
+	opts := createInterruptedCompactionState(t)
+
+	db, err := Open("test.db", opts)
+	assert.Nil(t, err)
+	v, err := db.Get([]byte{0})
+	assert.Nil(t, err)
+	assert.Equal(t, []byte{2}, v)
+
+	// Continue writing after recovery.
+	assert.Nil(t, db.Put([]byte{0}, []byte{3}))
+	assert.Nil(t, db.Close())
+
+	// Simulate another crash.
+	assert.Nil(t, touchFile(filepath.Join("test.db", lockName)))
+
+	db, err = Open("test.db", opts)
+	assert.Nil(t, err)
+	v, err = db.Get([]byte{0})
+	assert.Nil(t, err)
+	assert.Equal(t, []byte{3}, v)
+	assert.Nil(t, db.Close())
+}
+
+// Deletes acknowledged after a recovery must not be reverted by subsequent
+// recoveries.
+func TestRecoveryMultipleDelete(t *testing.T) {
+	opts := createInterruptedCompactionState(t)
+
+	db, err := Open("test.db", opts)
+	assert.Nil(t, err)
+	assert.Nil(t, db.Delete([]byte{0}))
+	assert.Nil(t, db.Close())
+
+	// Simulate another crash.
+	assert.Nil(t, touchFile(filepath.Join("test.db", lockName)))
+
+	db, err = Open("test.db", opts)
+	assert.Nil(t, err)
+	has, err := db.Has([]byte{0})
+	assert.Nil(t, err)
+	assert.Equal(t, false, has)
+	assert.Nil(t, db.Close())
+}
+
+// Consecutive recoveries and continued writes must not duplicate persistent
+// records or keep growing the number of segment files.
+func TestRecoveryNoGrowth(t *testing.T) {
+	opts := &Options{maxSegmentSize: 1024}
+	db, err := createTestDB(opts)
+	assert.Nil(t, err)
+	for j := byte(0); j < 42; j++ {
+		assert.Nil(t, db.Put([]byte{j}, []byte{1}))
+	}
+	assert.Nil(t, db.Delete([]byte{1}))
+	assert.Nil(t, db.Close())
+
+	var prevSegments, prevRecords int
+	for i := 0; i < 5; i++ {
+		// Simulate crash.
+		assert.Nil(t, touchFile(filepath.Join("test.db", lockName)))
+
+		db, err = Open("test.db", opts)
+		assert.Nil(t, err)
+
+		// Recovery must not append records.
+		segments := countSegmentFiles(t, "test.db")
+		records := countSegmentRecords(t, db)
+		if i > 0 {
+			assert.Equal(t, prevSegments, segments)
+			assert.Equal(t, prevRecords, records)
+		}
+
+		// Continue writing after recovery.
+		assert.Nil(t, db.Put([]byte{0}, []byte{byte(i)}))
+		prevSegments = countSegmentFiles(t, "test.db")
+		prevRecords = countSegmentRecords(t, db)
+		assert.Nil(t, db.Close())
+	}
+}
+
 func TestRecoveryIterator(t *testing.T) {
 	db, err := createTestDB(nil)
 	assert.Nil(t, err)
 
 	listRecords := func() []record {
 		var records []record
-		it, err := newRecoveryIterator(db.datalog)
-		assert.Nil(t, err)
+		it := newRecoveryIterator(db.datalog.segmentsBySequenceID())
 		for {
 			rec, err := it.next()
 			if err == ErrIterationDone {
